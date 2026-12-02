@@ -1,0 +1,5 @@
+.env*
+.next/
+node_modules/
+.netlify/
+scripts-setup-db.cjs
