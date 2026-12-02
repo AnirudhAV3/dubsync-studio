@@ -644,17 +644,30 @@ export default function Studio() {
     videoDuration: number,
     signal: AbortSignal,
     reportSubStage: (fraction: number, label: string, detail: string) => void,
-  ): Promise<TranscriptSegment[]> {
+  ): Promise<{ segments: TranscriptSegment[]; sourceMode: "browser" | "cloud" }> {
+    let cloudError: string | null = null;
     if (capabilities?.openai) {
       reportSubStage(0.35, "Transcribing English narration", "Cloud Whisper · word-accurate timestamps");
-      const wav = encodeMono16kWav(samples);
-      const form = new FormData();
-      form.append("audio", new Blob([wav], { type: "audio/wav" }), "audio.wav");
-      form.append("duration", String(videoDuration));
-      const response = await fetch("/api/transcribe", { method: "POST", body: form, signal });
-      if (!response.ok) throw await responseError(response, "Cloud transcription failed");
-      const data = (await response.json()) as { segments?: TranscriptSegment[] };
-      return (data.segments ?? []).map((segment, index) => ({ ...segment, id: `cloud-${index}` }));
+      try {
+        const wav = encodeMono16kWav(samples);
+        const form = new FormData();
+        form.append("audio", new Blob([wav], { type: "audio/wav" }), "audio.wav");
+        form.append("duration", String(videoDuration));
+        const response = await fetch("/api/transcribe", { method: "POST", body: form, signal });
+        if (!response.ok) throw await responseError(response, "Cloud transcription failed");
+        const data = (await response.json()) as { segments?: TranscriptSegment[] };
+        const segments = (data.segments ?? []).map((segment, index) => ({ ...segment, id: `cloud-${index}` }));
+        if (segments.length) return { segments, sourceMode: "cloud" };
+        cloudError = "Cloud transcription returned no timed speech.";
+      } catch (error) {
+        if (signal.aborted) throw error;
+        cloudError = error instanceof Error ? error.message : "Cloud transcription failed.";
+      }
+
+      const detail = /returned 401\b/.test(cloudError)
+        ? "OpenAI rejected its API key · switching to local Whisper"
+        : "Cloud transcription unavailable · switching to local Whisper";
+      reportSubStage(0.35, "Falling back to local transcription", detail);
     }
 
     const runModel = async (model: TranscriptionModel): Promise<TranscriptSegment[]> => {
@@ -677,12 +690,26 @@ export default function Studio() {
       return chunksToSegments(outcome.chunks, videoDuration);
     };
 
-    let found = await runModel("fast");
+    let found: TranscriptSegment[] = [];
+    try {
+      found = await runModel("fast");
+    } catch (error) {
+      if (signal.aborted) throw error;
+    }
     if (!found.length) {
       reportSubStage(0.75, "Retrying with accurate speech model", "Fast mode found no speech · trying Whisper Base");
-      found = await runModel("accurate");
+      try {
+        found = await runModel("accurate");
+      } catch (error) {
+        if (signal.aborted) throw error;
+        if (cloudError) {
+          const localMessage = error instanceof Error ? error.message : "Local Whisper failed.";
+          throw new Error(`${cloudError}. Local Whisper fallback also failed: ${localMessage}`);
+        }
+        throw error;
+      }
     }
-    return found;
+    return { segments: found, sourceMode: "browser" };
   }
 
   async function produceLanguageDubForVideo(params: {
@@ -910,7 +937,7 @@ export default function Studio() {
           let samples: Float32Array | null = null;
           let videoDuration = current.duration;
           let baseSegments: TranscriptSegment[] = [];
-          let sourceMode: SourceMode = capabilities?.openai ? "cloud" : "browser";
+          let sourceMode: SourceMode = "browser";
 
           if (manualOverride !== undefined) {
             if (!videoDuration) {
@@ -941,13 +968,15 @@ export default function Studio() {
             }
 
             updateQueueItem(current.id, (prev) => ({ ...prev, stepLabel: "Transcribing English speech…" }));
-            baseSegments = await transcribeSamples(samples, videoDuration, signal, (frac, label, detail) => {
+            const transcription = await transcribeSamples(samples, videoDuration, signal, (frac, label, detail) => {
               setPhase({
                 label: `${videoPrefix} · ${label}`,
                 detail,
                 target: videoStartPct + videoBaseSpan * (0.05 + frac * 0.23),
               });
             });
+            baseSegments = transcription.segments;
+            sourceMode = transcription.sourceMode;
             if (!baseSegments.length) {
               throw new Error("No English speech was detected in this video.");
             }
