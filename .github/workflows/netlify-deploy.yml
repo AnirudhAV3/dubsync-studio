@@ -1,0 +1,28 @@
+name: Deploy DubSync Studio to Netlify
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - name: Build and deploy production site
+        env:
+          NETLIFY_AUTH_TOKEN: ${{ secrets.NETLIFY_AUTH_TOKEN }}
+          NETLIFY_SITE_ID: aa4139d0-79e5-4258-9afa-67245bc7be16
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+        run: npx --yes netlify-cli@latest deploy --build --prod --site "$NETLIFY_SITE_ID"
