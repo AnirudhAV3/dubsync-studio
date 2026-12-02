@@ -5,7 +5,7 @@ import os from "node:os";
 import path from "node:path";
 
 export const MAX_VIDEO_BYTES = 250 * 1024 * 1024;
-export const MAX_CHUNK_BYTES = 32 * 1024 * 1024;
+export const MAX_CHUNK_BYTES = 4 * 1024 * 1024;
 const ID_RE = /^[a-zA-Z0-9_-]{8,64}$/;
 const STALE_MS = 2 * 60 * 60 * 1000;
 
@@ -85,7 +85,7 @@ export async function saveChunk(id: string, index: number, total: number, bytes:
     throw new Error("Invalid chunk request.");
   }
   if (index >= total) throw new Error("Chunk index is out of range.");
-  if (bytes.length > MAX_CHUNK_BYTES) throw new Error("Chunk is larger than 32 MB.");
+  if (bytes.length > MAX_CHUNK_BYTES) throw new Error("Chunk is larger than 4 MB.");
   const dir = partsDir(id);
   await mkdir(dir, { recursive: true });
   // writeFile keeps chunk retries idempotent.

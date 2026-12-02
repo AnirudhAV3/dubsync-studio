@@ -79,7 +79,8 @@ type QueuedVideo = {
   outputs: DubOutput[];
 };
 
-const VIDEO_CHUNK_BYTES = 16 * 1024 * 1024;
+const VIDEO_CHUNK_BYTES = 4 * 1024 * 1024;
+const SERVER_AUDIO_CHUNK_SECONDS = 60;
 const MAX_VIDEO_BYTES = 250 * 1024 * 1024;
 
 function makeClientId(prefix = "q"): string {
@@ -90,7 +91,7 @@ function makeClientId(prefix = "q"): string {
 
 async function responseError(response: Response, fallback: string): Promise<Error> {
   if (response.status === 413) {
-    return new Error("The upload was too large for the network. Use videos under 250 MB — large files are split into chunks automatically, so re-run Generate once.");
+    return new Error("The server rejected a video upload request as too large. Uploads are sent in smaller chunks; retry Generate and keep videos under 250 MB.");
   }
   try {
     const data = (await response.json()) as { error?: string };
@@ -558,29 +559,59 @@ export default function Studio() {
     setNotice("Cancelled.");
   }
 
-  async function extractOnServer(file: File, signal?: AbortSignal): Promise<Float32Array> {
-    const form = new FormData();
-    form.append("video", file);
-    const controller = new AbortController();
-    const timer = window.setTimeout(() => controller.abort(), 60_000);
-    const abort = () => controller.abort();
-    signal?.addEventListener("abort", abort, { once: true });
+  async function extractOnServer(videoId: string, duration: number, signal?: AbortSignal): Promise<Float32Array> {
+    const audioChunks: Float32Array[] = [];
+    let offset = 0;
     try {
-      const response = await fetch("/api/extract-audio", { method: "POST", body: form, signal: controller.signal });
-      if (!response.ok) throw await responseError(response, "Could not extract audio");
-      return await wavToMono16k(await response.arrayBuffer());
+      while (duration <= 0 || offset < duration - 0.05) {
+        if (signal?.aborted) throw new DOMException("Cancelled", "AbortError");
+        const chunkDuration = duration > 0 ? Math.min(SERVER_AUDIO_CHUNK_SECONDS, duration - offset) : SERVER_AUDIO_CHUNK_SECONDS;
+        const form = new FormData();
+        form.append("videoId", videoId);
+        form.append("startSeconds", String(offset));
+        form.append("durationSeconds", String(chunkDuration));
+
+        const controller = new AbortController();
+        const timer = window.setTimeout(() => controller.abort(), 60_000);
+        const abort = () => controller.abort();
+        signal?.addEventListener("abort", abort, { once: true });
+        try {
+          const response = await fetch("/api/extract-audio", { method: "POST", body: form, signal: controller.signal });
+          if (response.status === 204) break;
+          if (!response.ok) throw await responseError(response, "Could not extract audio");
+          const samples = await wavToMono16k(await response.arrayBuffer());
+          if (!samples.length) break;
+          audioChunks.push(samples);
+          offset += samples.length / 16000;
+          if (samples.length < chunkDuration * 16000 - 1600) break;
+        } finally {
+          window.clearTimeout(timer);
+          signal?.removeEventListener("abort", abort);
+        }
+      }
     } catch (caught) {
       if (caught instanceof DOMException && caught.name === "AbortError") {
         throw new Error(signal?.aborted ? "Cancelled." : "Audio extraction timed out after 60 seconds. Try an MP4 (H.264/AAC) file.");
       }
       throw caught;
-    } finally {
-      window.clearTimeout(timer);
-      signal?.removeEventListener("abort", abort);
     }
+
+    const totalSamples = audioChunks.reduce((total, samples) => total + samples.length, 0);
+    if (!totalSamples) throw new Error("The uploaded video does not contain a usable audio track.");
+    const combined = new Float32Array(totalSamples);
+    let writeOffset = 0;
+    for (const samples of audioChunks) {
+      combined.set(samples, writeOffset);
+      writeOffset += samples.length;
+    }
+    return combined;
   }
 
-  async function decodeSamplesForItem(item: QueuedVideo, signal: AbortSignal): Promise<Float32Array> {
+  async function decodeSamplesForItem(
+    item: QueuedVideo,
+    signal: AbortSignal,
+    onUploadProgress: (ratio: number, detail: string) => void,
+  ): Promise<Float32Array> {
     if (predecodedRef.current?.videoId === item.id) {
       if (predecodedRef.current.samples) return predecodedRef.current.samples;
       const awaited = await predecodedRef.current.promise;
@@ -588,7 +619,8 @@ export default function Studio() {
     }
     const direct = await videoFileToMono16k(item.file).catch(() => null);
     if (direct) return direct;
-    return extractOnServer(item.file, signal);
+    const storedId = await ensureStoredVideoForItem(item, signal, onUploadProgress);
+    return extractOnServer(storedId, item.duration, signal);
   }
 
   async function ensureStoredVideoForItem(
@@ -626,7 +658,7 @@ export default function Studio() {
         `part-${index}.bin`,
       );
       await postForm("/api/video", form, signal);
-      onProgress((index + 1) / total, `Uploading chunk ${index + 1} / ${total} · 16 MB each`);
+      onProgress((index + 1) / total, `Uploading chunk ${index + 1} / ${total} · 4 MB each`);
     }
     const doneForm = new FormData();
     doneForm.append("action", "finalize");
@@ -938,10 +970,17 @@ export default function Studio() {
           let videoDuration = current.duration;
           let baseSegments: TranscriptSegment[] = [];
           let sourceMode: SourceMode = "browser";
+          const reportAudioFallbackUpload = (ratio: number, detail: string) => {
+            setPhase({
+              label: `${videoPrefix} · Uploading video for audio extraction`,
+              detail,
+              target: videoStartPct + videoBaseSpan * (0.05 + ratio * 0.07),
+            });
+          };
 
           if (manualOverride !== undefined) {
             if (!videoDuration) {
-              samples = await decodeSamplesForItem(current, signal);
+              samples = await decodeSamplesForItem(current, signal, reportAudioFallbackUpload);
               videoDuration = samples.length / 16000;
               updateQueueItem(current.id, (prev) => ({ ...prev, duration: videoDuration, durationProbed: true }));
             }
@@ -957,7 +996,7 @@ export default function Studio() {
                   : "Decoding directly in your browser · no upload wait",
               target: videoStartPct + videoBaseSpan * 0.05,
             });
-            samples = await decodeSamplesForItem(current, signal);
+            samples = await decodeSamplesForItem(current, signal, reportAudioFallbackUpload);
             const estimated = samples.length / 16000;
             if (!videoDuration && estimated > 0) {
               videoDuration = estimated;
@@ -988,11 +1027,11 @@ export default function Studio() {
             predecodedRef.current = null;
           }
 
-          // 2) Upload source video in safe 16 MB chunks ONCE per video (reused by both Telugu & Hindi!).
+          // 2) Upload source video in safe 4 MB chunks ONCE per video (reused by both Telugu & Hindi!).
           updateQueueItem(current.id, (prev) => ({ ...prev, stepLabel: "Uploading video chunks…" }));
           setPhase({
             label: `${videoPrefix} · Uploading video in safe chunks`,
-            detail: "16 MB pieces · shared across languages",
+            detail: "4 MB pieces · shared across languages",
             target: videoStartPct + videoBaseSpan * 0.3,
           });
           const storedId = await ensureStoredVideoForItem(current, signal, (ratio, detail) => {
